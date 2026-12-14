@@ -25,6 +25,9 @@ from urllib.parse import unquote, urlparse
 
 US_PER_SECOND = 1_000_000.0
 DEFAULT_FPS = 30.0
+DEFAULT_WIDTH = 1920
+DEFAULT_HEIGHT = 1080
+__version__ = "0.2.0"
 
 MEDIA_EXTENSIONS = {
     ".3gp",
@@ -294,6 +297,46 @@ def timeline_root_from_template(path: Path) -> Optional[Path]:
         return None
 
 
+def extract_draft_meta_name(draft_root: Path) -> str:
+    for meta_name in ("draft_meta_info.json", "draft_info.json"):
+        meta_path = draft_root / meta_name
+        if not meta_path.exists():
+            continue
+        try:
+            data = read_json(meta_path)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(data, dict):
+            name = get_first_string(data, ("draft_name", "draftName", "name", "title"))
+            if name:
+                return name
+    return ""
+
+
+def extract_timeline_fps(template: Dict[str, Any]) -> Tuple[float, bool]:
+    """Return (fps, detected_from_draft)."""
+    for container in (template, template.get("config"), template.get("canvas_config")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("fps", "frame_rate", "frameRate", "draft_fps"):
+            value = to_number(container.get(key))
+            if value is not None and 1.0 <= value <= 240.0:
+                return value, True
+    return DEFAULT_FPS, False
+
+
+def extract_canvas_resolution(template: Dict[str, Any]) -> Tuple[int, int, bool]:
+    """Return (width, height, detected_from_draft)."""
+    for container in (template.get("canvas_config"), template.get("canvasConfig"), template):
+        if not isinstance(container, dict):
+            continue
+        width = to_number(container.get("width"))
+        height = to_number(container.get("height"))
+        if width is not None and height is not None and width >= 64 and height >= 64:
+            return int(round(width)), int(round(height)), True
+    return DEFAULT_WIDTH, DEFAULT_HEIGHT, False
+
+
 def collect_timeline_names(project_data: Any) -> Dict[str, str]:
     names: Dict[str, str] = {}
 
@@ -357,12 +400,41 @@ def discover_timelines(draft_root: Path) -> Tuple[List[TimelineCandidate], List[
             by_draft_root.setdefault(root, []).append(path)
 
     if not by_draft_root:
+        draft_content_paths: List[Path] = []
+        direct_content = draft_root / "draft_content.json"
+        if direct_content.exists():
+            draft_content_paths.append(direct_content)
+        else:
+            draft_content_paths.extend(sorted(iter_files_named(draft_root, ("draft_content.json",))))
+
+        if draft_content_paths:
+            for content_path in draft_content_paths:
+                root = content_path.parent
+                timeline_name = extract_draft_meta_name(root) or root.name
+                candidates.append(
+                    TimelineCandidate(
+                        draft_root=str(root),
+                        timeline_id="draft_content",
+                        template_path=str(content_path),
+                        timeline_name=timeline_name,
+                        project_path=str(root / "draft_meta_info.json")
+                        if (root / "draft_meta_info.json").exists()
+                        else "",
+                        layout_path="",
+                        active_hint=len(draft_content_paths) == 1,
+                    )
+                )
+            messages.append(
+                f"Discovered {len(draft_content_paths)} standard draft_content.json file(s) (no Timelines/<id>/template.json)."
+            )
+            return sorted(candidates, key=lambda item: (item.draft_root, item.timeline_id)), messages, invalid_project_files
+
         project_files = list(iter_files_named(draft_root, ("project.json",)))
         invalid_project_files = [str(path) for path in project_files if path.parent.name.lower() == "timelines"]
         if invalid_project_files:
             messages.append("Found Timelines/project.json files but no Timelines/<id>/template.json files.")
         else:
-            messages.append("No Jianying Timelines/<id>/template.json files found.")
+            messages.append("No Jianying Timelines/<id>/template.json or draft_content.json files found.")
         return candidates, messages, invalid_project_files
 
     for root, paths in by_draft_root.items():
@@ -523,22 +595,16 @@ def get_timerange(segment: Dict[str, Any], key: str) -> Tuple[Any, Any]:
     for candidate in candidates:
         timerange = segment.get(candidate)
         if isinstance(timerange, dict):
-            start = (
-                timerange.get("start")
-                or timerange.get("start_time")
-                or timerange.get("startTime")
-                or timerange.get("start_us")
-                or timerange.get("startUs")
-                or 0
-            )
-            duration = (
-                timerange.get("duration")
-                or timerange.get("dur")
-                or timerange.get("length")
-                or timerange.get("duration_us")
-                or timerange.get("durationUs")
-                or ""
-            )
+            start: Any = 0
+            for k in ("start", "start_time", "startTime", "start_us", "startUs"):
+                if timerange.get(k) is not None and timerange.get(k) != "":
+                    start = timerange[k]
+                    break
+            duration: Any = ""
+            for k in ("duration", "dur", "length", "duration_us", "durationUs"):
+                if timerange.get(k) is not None and timerange.get(k) != "":
+                    duration = timerange[k]
+                    break
             return start, duration
     return "", ""
 
@@ -631,7 +697,9 @@ class MediaResolver:
         self.draft_root = draft_root
         self.material_root = material_root
         self.needed_names = {name for name in needed_names if name}
+        self.needed_names_lower = {name.lower() for name in self.needed_names}
         self.index: Dict[str, List[Path]] = {}
+        self.index_lower: Dict[str, List[Path]] = {}
         if self.needed_names:
             self._build_index()
 
@@ -644,10 +712,16 @@ class MediaResolver:
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [name for name in dirnames if name not in {".git", "__pycache__"}]
                 for filename in filenames:
-                    if filename in self.needed_names:
-                        self.index.setdefault(filename, []).append(Path(dirpath) / filename)
+                    lower = filename.lower()
+                    if lower in self.needed_names_lower:
+                        full = Path(dirpath) / filename
+                        if filename in self.needed_names:
+                            self.index.setdefault(filename, []).append(full)
+                        self.index_lower.setdefault(lower, []).append(full)
         for filename, paths in list(self.index.items()):
             self.index[filename] = sorted(set(paths))
+        for filename, paths in list(self.index_lower.items()):
+            self.index_lower[filename] = sorted(set(paths))
 
     def resolve(self, declared_paths: Sequence[str]) -> Tuple[str, str, str, str]:
         if not declared_paths:
@@ -676,6 +750,14 @@ class MediaResolver:
                     status = "exact_filename_search_multiple"
                     note = f"{len(exact_matches)} exact filename matches; first sorted path selected."
                 return declared, str(exact_matches[0]), status, note
+            ci_matches = self.index_lower.get(filename.lower(), [])
+            if ci_matches:
+                status = "case_insensitive_filename_search"
+                note = f"Matched {ci_matches[0].name!r} case-insensitively."
+                if len(ci_matches) > 1:
+                    status = "case_insensitive_filename_search_multiple"
+                    note = f"{len(ci_matches)} case-insensitive filename matches; first sorted path selected."
+                return declared, str(ci_matches[0]), status, note
         return missing_declared, "", "missing", ""
 
 
@@ -938,8 +1020,8 @@ def write_resolve_build_script(path: Path, job: str, summary_name: str) -> None:
     script = f'''#!/usr/bin/env python3
 """Future live Resolve importer for Jianying conversion package {job}.
 
-Generated by jianying_to_resolve_offline.py. Do not run this until DaVinci
-Resolve is open and External scripting is enabled.
+Generated by jianying_to_resolve.py (v{__version__}). Do not run this until
+DaVinci Resolve is open and External scripting is enabled.
 """
 
 from __future__ import annotations
@@ -993,7 +1075,10 @@ def main():
     files = summary["files"]
     segments = read_csv(package_dir / files["segments_csv"])
     text_rows = read_csv(package_dir / files["text_labels_csv"])
-    fps = float(summary.get("timeline", {{}}).get("fps") or 30.0)
+    timeline_meta = summary.get("timeline", {{}})
+    fps = float(timeline_meta.get("fps") or 30.0)
+    res_width = int(timeline_meta.get("width") or 1920)
+    res_height = int(timeline_meta.get("height") or 1080)
 
     resolve = connect_resolve()
     project_manager = resolve.GetProjectManager()
@@ -1007,8 +1092,8 @@ def main():
         raise RuntimeError(f"Could not create or load Resolve project {{project_name!r}}")
 
     project.SetSetting("timelineFrameRate", str(int(fps) if fps.is_integer() else fps))
-    project.SetSetting("timelineResolutionWidth", "1920")
-    project.SetSetting("timelineResolutionHeight", "1080")
+    project.SetSetting("timelineResolutionWidth", str(res_width))
+    project.SetSetting("timelineResolutionHeight", str(res_height))
 
     media_pool = project.GetMediaPool()
     timeline_name = summary.get("resolve_timeline_name") or "{job}_timeline"
@@ -1037,7 +1122,7 @@ def main():
     for media_type in ("video", "audio"):
         track_rows = [row for row in segments if row.get("media_type") == media_type and row.get("resolved_path")]
         track_ids = sorted({{row.get("track_index") or "1" for row in track_rows}}, key=lambda value: int(value or 0))
-        for track_id in track_ids:
+        for resolve_track_num, track_id in enumerate(track_ids, start=1):
             clip_infos = []
             for row in [item for item in track_rows if (item.get("track_index") or "1") == track_id]:
                 media_item = media_by_path.get(row["resolved_path"])
@@ -1050,11 +1135,11 @@ def main():
                     "startFrame": start_frame,
                     "endFrame": max(start_frame, start_frame + duration_frame - 1),
                     "recordFrame": frame(row.get("target_start_sec"), fps),
-                    "trackIndex": int(track_id or 1),
+                    "trackIndex": resolve_track_num,
                 }}
                 clip_infos.append(clip_info)
             result = media_pool.AppendToTimeline(clip_infos) if clip_infos else []
-            append_results.append({{"media_type": media_type, "track_index": track_id, "requested": len(clip_infos), "result_count": len(result or [])}})
+            append_results.append({{"media_type": media_type, "source_track_index": track_id, "resolve_track_index": resolve_track_num, "requested": len(clip_infos), "result_count": len(result or [])}})
 
     marker_rows = []
     for row in segments:
@@ -1337,6 +1422,16 @@ TEXT_FIELDS = [
 ]
 
 
+def make_unique_package_dir(out_root: Path, base_name: str) -> Path:
+    candidate = out_root / base_name
+    counter = 1
+    while candidate.exists():
+        candidate = out_root / f"{base_name}_{counter:02d}"
+        counter += 1
+    candidate.mkdir(parents=True, exist_ok=False)
+    return candidate
+
+
 def run_conversion(args: argparse.Namespace) -> Dict[str, Any]:
     draft_root = Path(args.draft_root).resolve()
     material_root = Path(args.material_root).resolve()
@@ -1344,8 +1439,7 @@ def run_conversion(args: argparse.Namespace) -> Dict[str, Any]:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     requested_job = args.job_name or draft_root.name or "jianying_job"
     job = sanitize_name(requested_job)
-    package_dir = out_root / f"jianying_{job}_to_resolve_{timestamp}"
-    package_dir.mkdir(parents=True, exist_ok=False)
+    package_dir = make_unique_package_dir(out_root, f"jianying_{job}_to_resolve_{timestamp}")
     files = package_file_names(job)
 
     candidates, messages, invalid_project_files = discover_timelines(draft_root)
@@ -1390,8 +1484,11 @@ def run_conversion(args: argparse.Namespace) -> Dict[str, Any]:
     ]
 
     timeline_duration = template.get("duration", "")
+    detected_fps, fps_from_draft = extract_timeline_fps(template)
+    canvas_width, canvas_height, res_from_draft = extract_canvas_resolution(template)
     summary: Dict[str, Any] = {
         "status": "converted_offline",
+        "tool_version": __version__,
         "job_name": job,
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "draft_root": candidate.draft_root,
@@ -1403,7 +1500,11 @@ def run_conversion(args: argparse.Namespace) -> Dict[str, Any]:
             "name": candidate.timeline_name,
             "duration_us": timeline_duration,
             "duration_sec": us_to_sec(timeline_duration),
-            "fps": DEFAULT_FPS,
+            "fps": detected_fps,
+            "fps_source": "draft" if fps_from_draft else "default",
+            "width": canvas_width,
+            "height": canvas_height,
+            "resolution_source": "draft" if res_from_draft else "default",
         },
         "counts": {
             "discovered_timeline_count": len(candidates),
@@ -1452,17 +1553,49 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Offline Jianying/CapCut draft to Resolve conversion package builder."
     )
-    parser.add_argument("--draft-root", required=True, help="Draft folder or search root containing Timelines/<id>/template.json.")
-    parser.add_argument("--material-root", required=True, help="Root used for exact filename media relink search.")
-    parser.add_argument("--out", required=True, help="Parent directory where a timestamped conversion package is created.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--draft-root",
+        required=True,
+        help="Draft folder or search root containing Timelines/<id>/template.json or draft_content.json.",
+    )
+    parser.add_argument(
+        "--material-root",
+        default="",
+        help="Root used for filename media relink search (required unless --list-timelines is used).",
+    )
+    parser.add_argument(
+        "--out",
+        default="",
+        help="Parent directory where a timestamped conversion package is created (required unless --list-timelines is used).",
+    )
     parser.add_argument("--timeline-id", default="", help="Optional Timelines/<id> folder name to select.")
     parser.add_argument("--job-name", default="", help="Optional package/job name; sanitized for filenames.")
+    parser.add_argument(
+        "--list-timelines",
+        action="store_true",
+        help="Discover and print available timelines under --draft-root as JSON without writing output files.",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.list_timelines:
+        draft_root = Path(args.draft_root).resolve()
+        candidates, messages, invalid_project_files = discover_timelines(draft_root)
+        payload = {
+            "draft_root": str(draft_root),
+            "discovered_timeline_count": len(candidates),
+            "timelines": [asdict(item) for item in candidates],
+            "invalid_project_files": invalid_project_files,
+            "messages": messages,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if not args.material_root or not args.out:
+        parser.error("--material-root and --out are required unless --list-timelines is specified.")
     try:
         summary = run_conversion(args)
     except Exception as exc:  # noqa: BLE001 - CLI should emit concise failure.
